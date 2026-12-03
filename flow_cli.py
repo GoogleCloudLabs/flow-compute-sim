@@ -76,23 +76,27 @@ from flow.agent_platform_export import (
 )
 
 
-def parse_council_spec(council_str: Optional[str] = None) -> List[Dict[str, Any]]:
+def parse_council_spec(
+    council_str: Optional[str] = None,
+    role_rubric_mode: str = "matched",
+) -> List[Dict[str, Any]]:
     """
     Parses a CLI council string specification:
     Format: 'model:personality,model:personality[,model:personality]' or JSON array of officer dicts.
     Example: 'gemini-3.8-flash:neutral,gemini-3.8-flash:neutral'
-    If None or empty, returns DEFAULT_HEADLESS_COUNCIL.
+    If None or empty, returns DEFAULT_HEADLESS_COUNCIL validated with role_rubric_mode.
     Validates strictly 2 or 3 officers.
     """
+    norm_rubric = normalize_role_rubric_mode(role_rubric_mode)
     if not council_str or not council_str.strip():
-        return list(DEFAULT_HEADLESS_COUNCIL)
+        return validate_council(list(DEFAULT_HEADLESS_COUNCIL), role_rubric_mode=norm_rubric)
     
     trimmed = council_str.strip()
     if trimmed.startswith("["):
         try:
             parsed = json.loads(trimmed)
             if isinstance(parsed, list):
-                return validate_council(parsed)
+                return validate_council(parsed, role_rubric_mode=norm_rubric)
         except Exception:
             pass
 
@@ -127,7 +131,7 @@ def parse_council_spec(council_str: Optional[str] = None) -> List[Dict[str, Any]
             "personality": personality,
         })
     
-    return validate_council(officers)
+    return validate_council(officers, role_rubric_mode=norm_rubric)
 
 
 CANONICAL_STUDY_CONDITIONS: List[Dict[str, Any]] = [
@@ -261,7 +265,10 @@ CANONICAL_STUDY_CONDITIONS: List[Dict[str, Any]] = [
 
 _STUDY_CONDITION_LOOKUP: Dict[Any, Dict[str, Any]] = {}
 for _c in CANONICAL_STUDY_CONDITIONS:
-    _vo = validate_council(parse_council_spec(_c["council_spec"]), role_rubric_mode=_c["role_rubric_mode"])
+    _vo = validate_council(
+        parse_council_spec(_c["council_spec"], role_rubric_mode=_c["role_rubric_mode"]),
+        role_rubric_mode=_c["role_rubric_mode"],
+    )
     _sig = (
         tuple(
             (
@@ -375,7 +382,10 @@ def cmd_generate_world(args):
 def cmd_simulate(args):
     council_spec = getattr(args, "council", None)
     role_rubric_mode = normalize_role_rubric_mode(getattr(args, "role_rubric_mode", "matched"))
-    officers = validate_council(parse_council_spec(council_spec), role_rubric_mode=role_rubric_mode)
+    officers = validate_council(
+        parse_council_spec(council_spec, role_rubric_mode=role_rubric_mode),
+        role_rubric_mode=role_rubric_mode,
+    )
     council_name = format_council_name(officers)
     print(f"\n🚀 Running Flow End-to-End Simulation ({args.days} Days, {council_name}, Rubric: {role_rubric_mode})...\n")
 
@@ -3882,7 +3892,10 @@ def create_flow_handler(state: FlowAppState):
                 role_rubric_mode = normalize_role_rubric_mode(body.get("role_rubric_mode", "matched"))
                 raw_officers = body.get("officers")
                 if isinstance(raw_officers, str):
-                    custom_officers = validate_council(parse_council_spec(raw_officers), role_rubric_mode=role_rubric_mode)
+                    custom_officers = validate_council(
+                        parse_council_spec(raw_officers, role_rubric_mode=role_rubric_mode),
+                        role_rubric_mode=role_rubric_mode,
+                    )
                 elif isinstance(raw_officers, list):
                     custom_officers = validate_council(raw_officers, role_rubric_mode=role_rubric_mode)
                 elif "team" in body:

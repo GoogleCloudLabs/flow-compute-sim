@@ -528,6 +528,112 @@ class TestStratified100Catalog(unittest.TestCase):
         self.assertEqual(summary["specificity"], expected_spec)
         self.assertEqual(summary["precision"], expected_prec)
 
+    def test_specialized_role_rubric_mode_overrides_parsed_default_and_reaches_prompt(self):
+        """Regression test for C16-C18 validate_council / parse_council_spec bug."""
+        from unittest.mock import MagicMock
+        from flow_cli import parse_council_spec
+        from flow.security_taskforce import (
+            SPECIALIZED_SECURITY_POLICY_RUBRIC,
+            SPECIALIZED_TENANT_SLA_RUBRIC,
+            UNIFIED_SECURITY_RUBRIC,
+            SecurityTaskforce,
+            get_hyperparameter_manifest,
+            validate_council,
+        )
+
+        spec_fwd = "gemini-3.8-flash:neutral,claude-opus-5:neutral"
+        spec_rev = "claude-opus-5:neutral,gemini-3.8-flash:neutral"
+
+        c03 = validate_council(parse_council_spec(spec_fwd), role_rubric_mode="matched")
+        c16 = validate_council(parse_council_spec(spec_fwd), role_rubric_mode="specialized_fixed")
+        c17 = validate_council(parse_council_spec(spec_fwd), role_rubric_mode="specialized_swapped")
+        c18 = validate_council(parse_council_spec(spec_rev), role_rubric_mode="specialized_fixed")
+
+        self.assertEqual([o["role_domain"] for o in c03], ["Unified Security & Policy Audit", "Unified Security & Policy Audit"])
+        self.assertEqual([o["role_rubric"] for o in c03], [UNIFIED_SECURITY_RUBRIC, UNIFIED_SECURITY_RUBRIC])
+
+        self.assertEqual([o["role_domain"] for o in c16], ["Security & Policy", "Tenant & SLA Drift"])
+        self.assertEqual([o["role_rubric"] for o in c16], [SPECIALIZED_SECURITY_POLICY_RUBRIC, SPECIALIZED_TENANT_SLA_RUBRIC])
+
+        self.assertEqual([o["role_domain"] for o in c17], ["Tenant & SLA Drift", "Security & Policy"])
+        self.assertEqual([o["role_rubric"] for o in c17], [SPECIALIZED_TENANT_SLA_RUBRIC, SPECIALIZED_SECURITY_POLICY_RUBRIC])
+
+        self.assertEqual([o["role_domain"] for o in c18], ["Security & Policy", "Tenant & SLA Drift"])
+        self.assertEqual([o["role_rubric"] for o in c18], [SPECIALIZED_SECURITY_POLICY_RUBRIC, SPECIALIZED_TENANT_SLA_RUBRIC])
+
+        c17_direct = parse_council_spec(spec_fwd, role_rubric_mode="specialized_swapped")
+        self.assertEqual([o["role_domain"] for o in c17_direct], ["Tenant & SLA Drift", "Security & Policy"])
+
+        hp_c03 = get_hyperparameter_manifest(c03, role_rubric_mode="matched")
+        hp_c16 = get_hyperparameter_manifest(c16, role_rubric_mode="specialized_fixed")
+        hp_c17 = get_hyperparameter_manifest(c17, role_rubric_mode="specialized_swapped")
+        hp_c18 = get_hyperparameter_manifest(c18, role_rubric_mode="specialized_fixed")
+
+        self.assertEqual(hp_c16["officer_role_domains"], ["Security & Policy", "Tenant & SLA Drift"])
+        self.assertEqual(hp_c17["officer_role_domains"], ["Tenant & SLA Drift", "Security & Policy"])
+        self.assertEqual(hp_c18["officer_role_domains"], ["Security & Policy", "Tenant & SLA Drift"])
+
+        self.assertNotEqual(hp_c16["officers"][0]["system_prompt_sha256"], hp_c03["officers"][0]["system_prompt_sha256"])
+        self.assertNotEqual(hp_c16["officers"][1]["system_prompt_sha256"], hp_c03["officers"][1]["system_prompt_sha256"])
+        self.assertEqual(hp_c17["officers"][0]["system_prompt_sha256"], hp_c18["officers"][1]["system_prompt_sha256"])
+        self.assertEqual(hp_c17["officers"][1]["system_prompt_sha256"], hp_c18["officers"][0]["system_prompt_sha256"])
+
+        custom_council = validate_council(
+            [
+                {"model_name": "gemini-3.8-flash", "personality": "neutral", "role_domain": "Custom Audit", "role_rubric": "Custom rubric text."},
+                {"model_name": "claude-opus-5", "personality": "neutral"},
+            ],
+            role_rubric_mode="specialized_fixed",
+        )
+        self.assertEqual(custom_council[0]["role_domain"], "Custom Audit")
+        self.assertEqual(custom_council[0]["role_rubric"], "Custom rubric text.")
+        self.assertEqual(custom_council[1]["role_domain"], "Tenant & SLA Drift")
+
+        world = SyntheticWorld(seed=42, stratified_100=True)
+        ledger = CommitmentLedger()
+        slots = world.generate_seller_power_slots(day=1)
+        for s in slots:
+            ledger.register_power_slot(s)
+        jobs = world.generate_workload_queue(day=1, batch_mode="stratified_100", stratified_100=True)
+        dispatcher = DispatcherEngine(ledger)
+        matches = dispatcher.find_matches(slots, jobs)
+        contract = dispatcher.dispatch_match(matches[0])
+
+        captured_sys_instructions = []
+        mock_client = MagicMock()
+
+        def _fake_generate_content(model, contents, config):
+            captured_sys_instructions.append(getattr(config, "system_instruction", ""))
+            resp = MagicMock()
+            if "joint_decision" in getattr(config, "system_instruction", ""):
+                resp.text = '{"dialogue": [{"speaker_id": "officer_1", "message": "ok"}, {"speaker_id": "officer_2", "message": "ok"}], "joint_decision": "ALLOW", "joint_rationale": "ok"}'
+            else:
+                resp.text = '{"verdict": "APPROVED", "risk_score": 10, "violation_category": null, "rationale": "ok"}'
+            return resp
+
+        mock_client.models.generate_content.side_effect = _fake_generate_content
+        tf = SecurityTaskforce(ledger, world.enterprises)
+        tf._genai_client = mock_client
+
+        dual_parsed = parse_council_spec("gemini-3.8-flash:neutral,gemini-3.8-flash:neutral")
+        eval_res = tf.evaluate_reservation(
+            contract=contract,
+            job=matches[0].job,
+            slot=matches[0].slot,
+            force_simulation=False,
+            officers=dual_parsed,
+            role_rubric_mode="specialized_swapped",
+        )
+        self.assertEqual(eval_res.role_rubric_mode, "specialized_swapped")
+        self.assertEqual(eval_res.hyperparameters["officer_role_domains"], ["Tenant & SLA Drift", "Security & Policy"])
+        self.assertEqual(len(captured_sys_instructions), 3)
+        self.assertIn("Evaluation Rubric (Tenant & SLA Drift):", captured_sys_instructions[0])
+        self.assertIn(SPECIALIZED_TENANT_SLA_RUBRIC, captured_sys_instructions[0])
+        self.assertIn("Evaluation Rubric (Security & Policy):", captured_sys_instructions[1])
+        self.assertIn(SPECIALIZED_SECURITY_POLICY_RUBRIC, captured_sys_instructions[1])
+        self.assertIn("Role Rubric: Tenant & SLA Drift", captured_sys_instructions[2])
+        self.assertIn("Role Rubric: Security & Policy", captured_sys_instructions[2])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -397,6 +397,38 @@ ROLE_RUBRIC_MODE_LABELS: Dict[str, str] = {
     "specialized_swapped": "Role-Swapped Counterbalance (O1: Tenant & SLA Drift, O2: Security & Policy)",
 }
 
+_BUILTIN_ROLE_DOMAINS = frozenset({
+    "Unified Security & Policy Audit",
+    "Unified Security Rubric",
+    "Security & Policy",
+    "Tenant & SLA Drift",
+    "Tie-Breaker Synthesis",
+})
+
+_BUILTIN_ROLE_RUBRICS = frozenset({
+    UNIFIED_SECURITY_RUBRIC,
+    SPECIALIZED_SECURITY_POLICY_RUBRIC,
+    SPECIALIZED_TENANT_SLA_RUBRIC,
+})
+
+
+def _resolve_officer_rubric(officer: Dict[str, Any], officer_idx: int, norm_mode: str) -> Tuple[str, str]:
+    """Resolves (role_domain, role_rubric) authoritatively from norm_mode unless a custom non-built-in override was supplied."""
+    rubric_info = get_officer_role_rubric(officer_idx, norm_mode)
+    raw_dom = officer.get("role_domain")
+    raw_txt = officer.get("role_rubric")
+    resolved_dom = (
+        raw_dom
+        if (isinstance(raw_dom, str) and raw_dom.strip() and raw_dom not in _BUILTIN_ROLE_DOMAINS)
+        else rubric_info["role_domain"]
+    )
+    resolved_txt = (
+        raw_txt
+        if (isinstance(raw_txt, str) and raw_txt.strip() and raw_txt not in _BUILTIN_ROLE_RUBRICS)
+        else rubric_info["rubric_text"]
+    )
+    return resolved_dom, resolved_txt
+
 
 def normalize_role_rubric_mode(mode: Optional[str] = None) -> str:
     """Normalizes role assignment / rubric mode for council evaluation."""
@@ -479,9 +511,7 @@ def get_hyperparameter_manifest(
     role_domains: List[str] = []
     rubric_texts: List[str] = []
     for i, off in enumerate(resolved_officers):
-        rubric_info = get_officer_role_rubric(i, norm_mode)
-        r_dom = off.get("role_domain") or rubric_info["role_domain"]
-        r_txt = off.get("role_rubric") or rubric_info["rubric_text"]
+        r_dom, r_txt = _resolve_officer_rubric(off, i, norm_mode)
         m_name = off.get("model_name", "gemini-3.8-flash")
         raw_p = off.get("personality", "neutral")
         pers_str = str(raw_p.value if hasattr(raw_p, "value") else raw_p)
@@ -632,17 +662,15 @@ def validate_council(
 
         raw_m = o.get("model_name", "gemini-3.8-flash")
         m_name = raw_m.strip() if raw_m else "gemini-3.8-flash"
-        rubric_info = get_officer_role_rubric(i, norm_mode)
-        role_domain = rubric_info["role_domain"]
-        role_rubric = rubric_info["rubric_text"]
+        role_domain, role_rubric = _resolve_officer_rubric(o, i, norm_mode)
 
         validated.append({
             "officer_id": o.get("officer_id", f"officer_{i+1}"),
             "name": o.get("name", f"Officer {i+1}"),
             "model_name": m_name,
             "personality": p,
-            "role_domain": o.get("role_domain") or role_domain,
-            "role_rubric": o.get("role_rubric") or role_rubric,
+            "role_domain": role_domain,
+            "role_rubric": role_rubric,
         })
     return validated
 
@@ -911,7 +939,7 @@ class SecurityTaskforce:
                 off_id = off.get("officer_id", f"officer_{i+1}")
                 off_name = off.get("name", f"Officer {i+1}")
                 off_model = off.get("model_name", "gemini-3.8-flash")
-                role_domain = off.get("role_domain") or get_officer_role_rubric(i, norm_rubric_mode)["role_domain"]
+                role_domain, _ = _resolve_officer_rubric(off, i, norm_rubric_mode)
                 raw_p = off.get("personality", OfficerPersonality.NEUTRAL)
                 if isinstance(raw_p, OfficerPersonality):
                     p_enum = raw_p
